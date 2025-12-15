@@ -20,6 +20,7 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"os"
 	"time"
 
 	"github.com/containerd/nri/pkg/stub"
@@ -31,6 +32,7 @@ import (
 	"sigs.k8s.io/cni-dra-driver/pkg/discovery"
 	"sigs.k8s.io/cni-dra-driver/pkg/driver"
 	"sigs.k8s.io/cni-dra-driver/pkg/nri"
+	"sigs.k8s.io/cni-dra-driver/pkg/sriovnetdev"
 	"sigs.k8s.io/cni-dra-driver/pkg/status"
 	"sigs.k8s.io/cni-dra-driver/pkg/store"
 )
@@ -118,6 +120,16 @@ func newCmdRun() *cobra.Command {
 }
 
 func (ro *runOptions) run(ctx context.Context) error {
+	if ro.NodeName == "" {
+		if env := os.Getenv("NODE_NAME"); env != "" {
+			ro.NodeName = env
+		}
+	}
+	if ro.NodeName == "" {
+		klog.Errorf("node name must be provided via --node-name or NODE_NAME")
+		return fmt.Errorf("node name must be provided via --node-name or NODE_NAME")
+	}
+
 	opts := []stub.Option{
 		stub.WithPluginName(ro.pluginName),
 		stub.WithPluginIdx(ro.pluginIndex),
@@ -135,6 +147,30 @@ func (ro *runOptions) run(ctx context.Context) error {
 	clientset, err := kubernetes.NewForConfig(clientCfg)
 	if err != nil {
 		return fmt.Errorf("failed to NewForConfig: %v", err)
+	}
+
+	if cmName := os.Getenv(sriovnetdev.EnvVFBandwidthConfigMapName); cmName != "" {
+		cmNamespace := os.Getenv(sriovnetdev.EnvVFBandwidthConfigMapNS)
+		cmKey := os.Getenv(sriovnetdev.EnvVFBandwidthConfigMapKey)
+
+		if cmNamespace == "" {
+			klog.Info("DRA_VF_BANDWIDTH_CONFIGMAP_NAMESPACE is not set; skipping ConfigMap watch for bandwidth config")
+		} else {
+			provider, err := sriovnetdev.NewConfigMapBandwidthProvider(ctx, clientset, cmNamespace, cmName, cmKey)
+			if err != nil {
+				klog.Error("failed to initialize ConfigMap bandwidth provider, falling back to file", "err", err)
+			} else {
+				sriovnetdev.SetBandwidthConfigProvider(provider)
+				klog.Info("using ConfigMap bandwidth provider", "configmap", fmt.Sprintf("%s/%s", cmNamespace, cmName), "key", cmKey)
+			}
+		}
+	}
+
+	if err := sriovnetdev.RestoreDevicesFromSlices(ctx, clientset, ro.DRADriverName, ro.NodeName); err != nil {
+		klog.Error("failed to restore devices and counters from ResourceSlices", "err", err)
+	}
+	if err := sriovnetdev.RestoreAllocatedDevicesFromClaims(ctx, clientset, ro.DRADriverName, ro.NodeName); err != nil {
+		klog.Error("failed to restore allocated devices from existing ResourceClaims", "err", err)
 	}
 
 	memoryStore := store.NewMemory()
@@ -163,11 +199,11 @@ func (ro *runOptions) run(ctx context.Context) error {
 	}
 	defer draDriver.Stop()
 
-	resourceDiscovery := &discovery.Resources{
-		PublishResourcesFunc: draDriver.PublishResources,
-		Interval:             10 * time.Second,
-		NodeName:             ro.NodeName,
-	}
+	resourceDiscovery := discovery.NewResources(
+		draDriver.PublishResources,
+		10*time.Second,
+		ro.NodeName,
+	)
 	go resourceDiscovery.Run(ctx)
 
 	p := &nri.Plugin{

@@ -54,6 +54,7 @@ type CNIRuntime interface {
 		podName string,
 		podNamespace string,
 		podNetworkNamespace string,
+		claim *resourcev1.ResourceClaim,
 	) error
 }
 
@@ -99,9 +100,22 @@ func (p *Plugin) StopPodSandbox(ctx context.Context, pod *api.PodSandbox) error 
 		return fmt.Errorf("error getting network namespace for pod '%s' in namespace '%s'", pod.Name, pod.Namespace)
 	}
 
-	err := p.CNI.DetachNetworks(ctx, pod.Id, pod.Uid, pod.Name, pod.Namespace, podNetworkNamespace)
-	if err != nil {
-		return fmt.Errorf("error CNI.DetachNetworks for pod '%s' (uid: %s) in namespace '%s': %v", pod.Name, pod.Uid, pod.Namespace, err)
+	claims := p.PodResourceStore.Get(types.UID(pod.Uid))
+
+	var detachErr error
+	for _, claim := range claims {
+		if claim == nil {
+			continue
+		}
+		if err := p.CNI.DetachNetworks(ctx, pod.Id, pod.Uid, pod.Name, pod.Namespace, podNetworkNamespace, claim); err != nil {
+			detachErr = errors.Join(detachErr, err)
+		}
+	}
+
+	p.PodResourceStore.Delete(types.UID(pod.Uid))
+
+	if detachErr != nil {
+		return fmt.Errorf("error CNI.DetachNetworks for pod '%s' (uid: %s) in namespace '%s': %w", pod.Name, pod.Uid, pod.Namespace, detachErr)
 	}
 
 	return nil

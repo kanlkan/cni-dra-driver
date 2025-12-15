@@ -256,6 +256,7 @@ type requestStatus struct {
 	allocatedDeviceStatusData runtime.RawExtension
 	networkData               *resourcev1.NetworkDeviceData
 	generateErrorOnAdd        bool
+	expectedIfName            string
 }
 
 func (rs *requestStatus) getRequestStatus() runtime.RawExtension {
@@ -296,6 +297,8 @@ var requestStatusList = []*requestStatus{
 
 type mockLibCNIConfig struct {
 	*libcni.CNIConfig
+	lastNetBytes []byte
+	lastIfName   string
 }
 
 func newMockLibCNIConfig() *mockLibCNIConfig {
@@ -307,10 +310,22 @@ func newMockLibCNIConfig() *mockLibCNIConfig {
 func (mlcc *mockLibCNIConfig) AddNetworkList(ctx context.Context, net *libcni.NetworkConfigList, rt *libcni.RuntimeConf) (types.Result, error) {
 	requestStatusMap := map[string]*requestStatus{} // key = CNIConfig.Config
 	for _, rs := range requestStatusList {
-		requestStatusMap[string(rs.cniConfig.Config.Raw)] = rs
+		normalized, err := normalizeSriovConfig(rs.cniConfig.Config.Raw)
+		if err != nil {
+			normalized = rs.cniConfig.Config.Raw
+		}
+		requestStatusMap[string(normalized)] = rs
 	}
 
-	rs, exist := requestStatusMap[string(net.Bytes)]
+	mlcc.lastNetBytes = net.Bytes
+	mlcc.lastIfName = rt.IfName
+
+	normalizedKey, err := normalizeSriovConfig(net.Bytes)
+	if err != nil {
+		return nil, fmt.Errorf("failed to normalize CNI config: %w", err)
+	}
+
+	rs, exist := requestStatusMap[string(normalizedKey)]
 	if !exist {
 		return nil, fmt.Errorf("CNI config not found")
 	}
@@ -319,8 +334,13 @@ func (mlcc *mockLibCNIConfig) AddNetworkList(ctx context.Context, net *libcni.Ne
 		return nil, fmt.Errorf("injected error on AddNetworkList")
 	}
 
-	if rs.cniConfig.IfName != rt.IfName {
-		return nil, fmt.Errorf("ifName not match, expected %q, got %q", rs.cniConfig.IfName, rt.IfName)
+	expectedIfName := rs.cniConfig.IfName
+	if rs.expectedIfName != "" {
+		expectedIfName = rs.expectedIfName
+	}
+
+	if expectedIfName != rt.IfName {
+		return nil, fmt.Errorf("ifName not match, expected %q, got %q", expectedIfName, rt.IfName)
 	}
 
 	return cni100.NewResult(rs.allocatedDeviceStatusData.Raw)
@@ -341,5 +361,207 @@ func newResourceClaim(
 			},
 			Devices: allocatedDeviceStatus,
 		},
+	}
+}
+
+func normalizeSriovConfig(raw []byte) ([]byte, error) {
+	conf := map[string]any{}
+	if err := json.Unmarshal(raw, &conf); err != nil {
+		return nil, err
+	}
+
+	if plugins, ok := conf["plugins"]; ok {
+		if list, ok := plugins.([]any); ok {
+			for i, entry := range list {
+				plugin, ok := entry.(map[string]any)
+				if !ok {
+					continue
+				}
+				if pluginType, _ := plugin["type"].(string); pluginType == "sriov" {
+					delete(plugin, "deviceID")
+					list[i] = plugin
+				}
+			}
+			conf["plugins"] = list
+		}
+	} else if pluginType, _ := conf["type"].(string); pluginType == "sriov" {
+		delete(conf, "deviceID")
+	}
+
+	normalized, err := json.Marshal(conf)
+	if err != nil {
+		return nil, err
+	}
+
+	return normalized, nil
+}
+
+func TestRuntime_AttachNetworks_SriovDeviceID(t *testing.T) {
+	var resolverCalls int
+	restore := cni.SetSriovPCIResolverForTest(func(pool, device string) (string, error) {
+		resolverCalls++
+		if pool != "pool-sriov" || device != "vf-net0" {
+			return "", fmt.Errorf("unexpected lookup %s/%s", pool, device)
+		}
+		return "0000:3b:00.4", nil
+	})
+	defer restore()
+
+	mlcc := newMockLibCNIConfig()
+
+	sriovConfig := `{"cniVersion":"1.0.0","name":"sriov-net0","plugins":[{"type":"sriov","ipam":{"type":"host-local","ranges":[[{"subnet":"10.10.1.0/24"}]]}}]}`
+
+	rs := &requestStatus{
+		Request: "request-sriov",
+		Driver:  driverName,
+		Pool:    "pool-sriov",
+		Device:  "vf-net0",
+		cniConfig: &v1alpha1.CNIConfig{
+			IfName: "net-sriov",
+			Config: runtime.RawExtension{Raw: []byte(sriovConfig)},
+		},
+		allocatedDeviceStatusData: requestStatusList[0].allocatedDeviceStatusData,
+		networkData:               requestStatusList[0].networkData,
+	}
+
+	requestStatusList = append(requestStatusList, rs)
+	defer func() {
+		requestStatusList = requestStatusList[:len(requestStatusList)-1]
+	}()
+
+	claim := newResourceClaim(
+		[]resourcev1.DeviceRequestAllocationResult{
+			{Request: rs.Request, Driver: rs.Driver, Pool: rs.Pool, Device: rs.Device},
+		},
+		[]resourcev1.DeviceAllocationConfiguration{
+			{
+				Requests: []string{rs.Request},
+				DeviceConfiguration: resourcev1.DeviceConfiguration{
+					Opaque: &resourcev1.OpaqueDeviceConfiguration{
+						Driver:     driverName,
+						Parameters: rs.getRequestStatus(),
+					},
+				},
+			},
+		},
+		nil,
+	)
+
+	rntm := &cni.Runtime{
+		CNIConfig:  mlcc,
+		DriverName: driverName,
+	}
+
+	if _, err := rntm.AttachNetworks(context.Background(), "pod-id", "pod-uid", "pod-name", "pod-namespace", "pod-net-ns", claim); err != nil {
+		t.Fatalf("AttachNetworks returned error: %v", err)
+	}
+
+	if len(mlcc.lastNetBytes) == 0 {
+		t.Fatalf("expected CNI config to be passed to AddNetworkList")
+	}
+
+	conf := map[string]any{}
+	if err := json.Unmarshal(mlcc.lastNetBytes, &conf); err != nil {
+		t.Fatalf("failed to unmarshal CNI config passed to AddNetworkList: %v", err)
+	}
+
+	plugins, ok := conf["plugins"].([]any)
+	if !ok || len(plugins) == 0 {
+		t.Fatalf("expected plugins in CNI config")
+	}
+
+	found := false
+	for _, entry := range plugins {
+		plugin, ok := entry.(map[string]any)
+		if !ok {
+			continue
+		}
+		if pluginType, _ := plugin["type"].(string); pluginType == "sriov" {
+			if deviceID, _ := plugin["deviceID"].(string); deviceID == "0000:3b:00.4" {
+				found = true
+				break
+			}
+		}
+	}
+
+	if !found {
+		t.Errorf("deviceID was not injected into sriov plugin: %v", conf)
+	}
+
+	if resolverCalls == 0 {
+		t.Errorf("expected SR-IOV PCI resolver to be invoked")
+	}
+
+	if t.Failed() {
+		return
+	}
+}
+
+func TestRuntime_AttachNetworks_DefaultInterfaceName(t *testing.T) {
+	var resolverCalls int
+	restore := cni.SetSriovPCIResolverForTest(func(pool, device string) (string, error) {
+		resolverCalls++
+		if pool != "pool-default" || device != "vf-net1" {
+			return "", fmt.Errorf("unexpected lookup %s/%s", pool, device)
+		}
+		return "0000:3b:00.5", nil
+	})
+	defer restore()
+
+	mlcc := newMockLibCNIConfig()
+
+	sriovConfig := `{"cniVersion":"1.0.0","name":"sriov-net1","plugins":[{"type":"sriov","ipam":{"type":"host-local","ranges":[[{"subnet":"10.10.2.0/24"}]]}}]}`
+
+	rs := &requestStatus{
+		Request: "Sriov.Net0",
+		Driver:  driverName,
+		Pool:    "pool-default",
+		Device:  "vf-net1",
+		cniConfig: &v1alpha1.CNIConfig{
+			Config: runtime.RawExtension{Raw: []byte(sriovConfig)},
+		},
+		expectedIfName:            "vf-net1",
+		allocatedDeviceStatusData: requestStatusList[0].allocatedDeviceStatusData,
+		networkData:               requestStatusList[0].networkData,
+	}
+
+	requestStatusList = append(requestStatusList, rs)
+	defer func() {
+		requestStatusList = requestStatusList[:len(requestStatusList)-1]
+	}()
+
+	claim := newResourceClaim(
+		[]resourcev1.DeviceRequestAllocationResult{
+			{Request: rs.Request, Driver: rs.Driver, Pool: rs.Pool, Device: rs.Device},
+		},
+		[]resourcev1.DeviceAllocationConfiguration{
+			{
+				Requests: []string{rs.Request},
+				DeviceConfiguration: resourcev1.DeviceConfiguration{
+					Opaque: &resourcev1.OpaqueDeviceConfiguration{
+						Driver:     driverName,
+						Parameters: rs.getRequestStatus(),
+					},
+				},
+			},
+		},
+		nil,
+	)
+
+	rntm := &cni.Runtime{
+		CNIConfig:  mlcc,
+		DriverName: driverName,
+	}
+
+	if _, err := rntm.AttachNetworks(context.Background(), "pod-id", "pod-uid", "pod-name", "pod-namespace", "pod-net-ns", claim); err != nil {
+		t.Fatalf("AttachNetworks returned error: %v", err)
+	}
+
+	if mlcc.lastIfName != rs.expectedIfName {
+		t.Fatalf("expected generated ifName %q, got %q", rs.expectedIfName, mlcc.lastIfName)
+	}
+
+	if resolverCalls == 0 {
+		t.Fatalf("expected SR-IOV PCI resolver to be invoked")
 	}
 }

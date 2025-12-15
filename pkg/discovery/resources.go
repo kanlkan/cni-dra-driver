@@ -30,6 +30,7 @@ import (
 	"k8s.io/dynamic-resource-allocation/resourceslice"
 	"k8s.io/klog/v2"
 	"sigs.k8s.io/cni-dra-driver/apis/v1alpha1"
+	"sigs.k8s.io/cni-dra-driver/pkg/sriovnetdev"
 )
 
 // PublishResources is a function type to advertise resources.
@@ -41,13 +42,23 @@ type Resources struct {
 	PublishResourcesFunc PublishResources
 	Interval             time.Duration
 	NodeName             string
+	SriovNetDevBuilder   *sriovnetdev.Builder
+}
+
+func NewResources(pub PublishResources, interval time.Duration, nodeName string) *Resources {
+	return &Resources{
+		PublishResourcesFunc: pub,
+		Interval:             interval,
+		NodeName:             nodeName,
+		SriovNetDevBuilder:   sriovnetdev.NewBuilder(nodeName),
+	}
 }
 
 // Run starts the periodic discovery of network devices
 // and publishing them via the PublishResourcesFunc.
 func (r *Resources) Run(ctx context.Context) {
 	for {
-		devices, err := r.ListDevices()
+		devices, sharedCounters, err := r.ListDevices()
 		if err != nil {
 			klog.FromContext(ctx).Error(err, "failed to list devices")
 			continue
@@ -59,7 +70,10 @@ func (r *Resources) Run(ctx context.Context) {
 			Pools: map[string]resourceslice.Pool{
 				r.NodeName: {
 					Slices: []resourceslice.Slice{
-						{Devices: devices},
+						{
+							Devices:        devices,
+							SharedCounters: sharedCounters,
+						},
 					},
 				},
 			},
@@ -82,20 +96,44 @@ func (r *Resources) Run(ctx context.Context) {
 // ListDevices lists the network devices available on the node using ghw library.
 // It returns a slice of resourcev1.Device representing the network devices.
 // The device attributes include the interface name, MAC address, and PCI address (if available).
-func (r *Resources) ListDevices() ([]resourcev1.Device, error) {
-	devices := []resourcev1.Device{}
-
+// For SR-IOV NICs, it returns the devices alongside any shared counters (for partitionable devices)
+// such as PF-level bandwidth shared across VFs.
+func (r *Resources) ListDevices() ([]resourcev1.Device, []resourcev1.CounterSet, error) {
 	netInfo, err := ghw.Network()
 	if err != nil {
-		return nil, fmt.Errorf("failed to get network info: %v", err)
+		return nil, nil, fmt.Errorf("failed to get network info: %v", err)
 	}
 
-	allowMultipleAllocations := true
+	VFs, remains, err := r.SriovNetDevBuilder.FilterSriovNetDev(netInfo)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to get SR-IOV NICs: %v", err)
+	}
+	sriovDevices, sharedCounters, err := r.SriovNetDevBuilder.BuildSriovDevices(VFs)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to build SR-IOV devices: %v", err)
+	}
+	klog.Info("SriovNetDevices", sriovDevices)
 
+	nonSriovDevices, err := r.BuildNonSriovDevices(remains)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to build Non SR-IOV devices: %v", err)
+	}
+	klog.Info("NonSriovNetDevices", nonSriovDevices)
+
+	devices := make([]resourcev1.Device, 0, len(sriovDevices)+len(nonSriovDevices))
+	devices = append(sriovDevices, nonSriovDevices...)
+
+	return devices, sharedCounters, nil
+}
+
+func (r *Resources) BuildNonSriovDevices(netinfo *ghw.NetworkInfo) ([]resourcev1.Device, error) {
+	devices := []resourcev1.Device{}
+
+	allowMultipleAllocations := true
 	one := resource.MustParse("1")
 	maxVirtualDevices := resource.MustParse("65535")
 
-	for _, nic := range netInfo.NICs {
+	for _, nic := range netinfo.NICs {
 		device := resourcev1.Device{
 			Name: nic.Name,
 			Attributes: map[resourcev1.QualifiedName]resourcev1.DeviceAttribute{
@@ -110,7 +148,6 @@ func (r *Resources) ListDevices() ([]resourcev1.Device, error) {
 					},
 				},
 			},
-			NodeName:                 &r.NodeName,
 			AllowMultipleAllocations: &allowMultipleAllocations,
 		}
 
@@ -120,6 +157,7 @@ func (r *Resources) ListDevices() ([]resourcev1.Device, error) {
 
 		if nic.PCIAddress != nil && *nic.PCIAddress != "" {
 			device.Attributes[deviceattribute.StandardDeviceAttributePCIeRoot] = resourcev1.DeviceAttribute{StringValue: nic.PCIAddress}
+			device.Attributes[v1alpha1.PCIAddress] = resourcev1.DeviceAttribute{StringValue: nic.PCIAddress}
 		}
 
 		devices = append(devices, device)

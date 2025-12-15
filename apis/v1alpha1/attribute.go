@@ -26,8 +26,16 @@ const (
 
 	// InterfaceName is used to set the interface name attribute of a network device.
 	InterfaceName resourcev1.QualifiedName = DeviceAttributePrefix + "interfaceName"
+	// InterfaceType is used to set the interface type (physical, sriov, rdma) attributes of a network device.
+	InterfaceType resourcev1.QualifiedName = DeviceAttributePrefix + "interfaceType"
 	// MacAddress is used to set the MAC address attribute of a network device.
 	MacAddress resourcev1.QualifiedName = DeviceAttributePrefix + "macAddress"
 	// MaxVirtualDevices is used to set the maximum number of virtual devices in a device capacity.
 	MaxVirtualDevices resourcev1.QualifiedName = DeviceAttributePrefix + "maxVirtualDevices"
+	// MaxBandwidth is used to set the maximum number of SR-IOV NICs, which equals to these parents PF's maximum bandwidth.
+	MaxBandwidth resourcev1.QualifiedName = DeviceAttributePrefix + "maxBandwidth"
+	// PCIAddress is used to set the PCI Address of SR-IOV NICs, required by sriov-cni.
+	PCIAddress resourcev1.QualifiedName = DeviceAttributePrefix + "pciAddress"
+	// AllocatedBandwidth is used to set the bandwidth share assigned to a VF (int, same unit as MaxBandwidth value).
+	AllocatedBandwidth resourcev1.QualifiedName = DeviceAttributePrefix + "allocatedBandwidth"
 )

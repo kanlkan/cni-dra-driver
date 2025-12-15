@@ -31,3 +31,24 @@ type CNIConfig struct {
 	// Config represents the CNI Config.
 	Config runtime.RawExtension `json:"config"`
 }
+
+type InterfaceTypeAttr int
+
+const (
+	Physical InterfaceTypeAttr = iota
+	Sriov
+	Rdma
+)
+
+func (i InterfaceTypeAttr) String() string {
+	switch i {
+	case Physical:
+		return "Physical"
+	case Sriov:
+		return "Sriov"
+	case Rdma:
+		return "Rdma"
+	default:
+		return "Unknown InterfaceTypeAttr"
+	}
+}
