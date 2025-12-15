@@ -1,0 +1,20 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: vf-bandwidth
+  namespace: default
+data:
+  vf-bandwidth.yaml: |
+    nodes:
+      node1:
+        parents:
+          # Use the parent PF identifier (clean PCI address)
+          0000:a8:00.0:
+            # Key: VF PCIe address, Value: Percentage of bandwidth
+            0000:a8:01.0: 80
+            0000:a8:01.1: 20
+      node2:
+        parents:
+          0000:98:00.0:
+            0000:98:00.2: 40
+            0000:98:00.3: 60

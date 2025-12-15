@@ -1,0 +1,55 @@
+# K8s v1.34 DRA利用向け kubeadm config
+apiVersion: kubeadm.k8s.io/v1beta4
+kind: InitConfiguration
+nodeRegistration:
+  criSocket: "unix:///var/run/crio/crio.sock"   # specify CRI socket
+---
+apiVersion: kubeadm.k8s.io/v1beta4
+kind: ClusterConfiguration
+apiServer:
+  extraArgs:
+  - name: "feature-gates"
+    value: "DynamicResourceAllocation=true"
+  - name: "feature-gates"
+    value: "DRAConsumableCapacity=true"
+  - name: "feature-gates"
+    value: "DRAResourceClaimDeviceStatus=true"
+  - name: "feature-gates"
+    value: "DRAPartitionableDevices=true"
+  - name: "runtime-config"
+    value: "resource.k8s.io/v1beta1=true"
+  - name: "runtime-config"
+    value: "resource.k8s.io/v1beta2=true"
+controllerManager:
+  extraArgs:
+  - name: "feature-gates"
+    value: "DynamicResourceAllocation=true"
+  - name: "feature-gates"
+    value: "DRAConsumableCapacity=true"
+  - name: "feature-gates"
+    value: "DRAResourceClaimDeviceStatus=true"
+  - name: "feature-gates"
+    value: "DRAPartitionableDevices=true"
+scheduler:
+  extraArgs:
+  - name: "feature-gates"
+    value: "DynamicResourceAllocation=true"
+  - name: "feature-gates"
+    value: "DRAConsumableCapacity=true"
+  - name: "feature-gates"
+    value: "DRAResourceClaimDeviceStatus=true"
+  - name: "feature-gates"
+    value: "DRAPartitionableDevices=true"
+networking:
+  podSubnet: "182.16.0.0/16"              # your required network CIDR
+kubernetesVersion: "v1.34.2"
+controlPlaneEndpoint: "cluster-endpoint"
+#imageRepository: "{{ k8s_registry }}"    # "registry.k8s.io" is default
+---
+apiVersion: kubelet.config.k8s.io/v1beta1
+kind: KubeletConfiguration
+featureGates:
+  DynamicResourceAllocation: true
+  DRAConsumableCapacity: true
+  DRAResourceClaimDeviceStatus: true
+  DRAPartitionableDevices: true

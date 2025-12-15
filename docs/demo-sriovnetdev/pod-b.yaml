@@ -1,0 +1,63 @@
+---
+apiVersion: resource.k8s.io/v1
+kind: ResourceClaimTemplate
+metadata:
+  name: sriov-net1
+spec:
+  spec:
+    devices:
+      requests:
+      - name: sriov-net1
+        exactly:
+          deviceClassName: network-interface
+          allocationMode: ExactCount
+          count: 1
+          selectors:
+          - cel:
+              expression: >
+                "interfaceType" in device.attributes["cni.dra.networking.x-k8s.io"] &&
+                device.attributes["cni.dra.networking.x-k8s.io"].interfaceType == "Sriov" &&
+                "allocatedBandwidth" in device.attributes["cni.dra.networking.x-k8s.io"] &&
+                device.attributes["cni.dra.networking.x-k8s.io"].allocatedBandwidth > 50000
+      config:
+      - requests:
+        - sriov-net1
+        opaque:
+          driver: cni.dra.networking.x-k8s.io
+          parameters: # CNIParameters with the GVK, interface name and CNI Config (in YAML format).
+            apiVersion: cni.networking.x-k8s.io/v1alpha1
+            kind: CNI
+            config:
+              cniVersion: 1.0.0
+              name: sriov-net1
+              plugins:
+              - type: sriov
+                ipam:
+                  type: static
+                  addresses:
+                  - address: 192.168.130.120/24
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: demo-sriovnetdev-pod-b
+spec:
+  containers:
+  - name: ubuntu
+    image: ubuntu:24.04
+    imagePullPolicy: IfNotPresent
+    command:
+    - sleep
+    - infinity
+    resources:
+      requests:
+        memory: 1024Mi
+        cpu: 2
+      limits:
+        memory: 1024Mi
+        cpu: 2
+      claims:
+      - name: sriov
+  resourceClaims:
+  - name: sriov
+    resourceClaimTemplateName: sriov-net1
